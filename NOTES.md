@@ -2,6 +2,70 @@
 
 ## Agent handoff / active work (2026-11-08, latest)
 
+### >>> UPDATE 2026-12-18 evening - 0105 kernel + boot images + fresh root, phone not attached <<<
+
+CI run **50337927944** (PR #1, commit `6b905b8`) **success**. All 105
+patches applied. `xnu/out-0105/kernel.development.sweet` 17,317,344 B,
+SHA256 `17f11ab72044fcd764523b6fdc0b5187b33e6bd6705a4ca933c9fd83e02d1a61`.
+The binary contains `SWEET SMMU:`, `SWEET DPU: %s fetch pix`,
+`src_addr at sspp+0x1000`, and `sweetfb_smmu`.
+
+Boot images were packed on KernelOS-PC with the phone DTB already in that
+checkout (`dtb/davinci.dtb` 397,929 B, SHA256
+`c7b24d9b2324e57193f3f3b98fc77464024c0ec5078a95df21d23709cfa05cc8`) and
+the existing `sweet-0104.adt`. Cmdline is the 0103 feel line without the
+probe args, `cpus=8`, `sweetdpu=2`, `davinci_touch_probeonly=0`:
+
+- `E:\Sborrosuigay\ios-artifacts-0105\shim-boot-0105-feel.img` 17,313,792 B
+  SHA256 `e83f5103fe39ca6926b486ddc271e0bd0c0289e8849d527b94419200fff228cb`
+  (`sweetfb_flip=1`)
+- `E:\Sborrosuigay\ios-artifacts-0105\shim-boot-0105-safe.img` 17,313,792 B
+  SHA256 `56562ffdb7e270dabaec81fc9f589fa28b3edd6479090dfc85f276bb585c77a3`
+  (`sweetfb_flip=0`)
+
+Both ramdisks match their payloads and both embedded DTBs match the phone
+DTB. `adb` and `fastboot` saw no device. Nothing was booted or flashed.
+
+A fresh iOS 16.7.16 (20H392) root was also built from the Apple IPSW
+volumes, with `sweet-root-tweaks.py`. The cloud VM kernel has no hfsplus,
+so the copy ran in a QEMU guest. Result:
+`/home/ubuntu/ios-artifacts/ios16-root-20H392.img` 16 GiB, 12 GiB used,
+fsck OK, launchd/dyld/keybag/Setup prefs present, 44 dyld cache links.
+Sparse image `ios16-root-20H392.simg` 12 GiB, SHA256
+`b8873b4067fe3b6843810909d76dc61d0160e79a45c20d8e507ad0c110e0d145`.
+`sweet-root-tweaks.py` warned that the mobileactivationd system container
+was absent, so the data ark was not seeded. That simg is **not** on the
+PC yet, and flashing it would erase `userdata`. Do not flash until the
+user confirms and davinci is in fastboot. The previous phone root may
+still be the one last booted in November; a `fastboot boot` of the 0105
+image does not need a new flash if that root still mounts.
+
+Last phone result is still 0103 (2026-11-09): the CA surface held a real
+black frame, flips latched, and none of the fetchtest markers reached the
+panel. 0104 (chart + SSPP dump, CI 42659894924) was built and **not**
+recorded as booted.
+
+0105 (`xnu/patches/0105-davinci-dpu-smmu-fetch.patch`, source
+`tools/gpu-src/SweetDisplay.cpp`) treats that as a fetch that is not
+reading the buffer we programmed:
+
+- SM7150 MDSS is on apps SMMU stream `0x800` (mask `0x440`). The probe
+  logs the matching SMR/S2CR and context bank. If `SCTLR.M` is set and
+  `sweetfb_flip` is on (the default), it clears `M` and does
+  `TLBIALLNSNH`. `sweetfb_smmu=0` logs only. S2CR is left untouched.
+- A flip rewrites `SW_PIX_EXT` for a 1:1 window and clears QSEED3 enable
+  at VIG `+0xa00`. The log line is `SWEET DPU: <when> fetch pix ...`,
+  plus `src_addr at sspp+0x1000`.
+
+Local: `tools/check-patches.py` OK, `tools/verify-patch-chain.py 0099..0105`
+chain OK, `clang++ -fsyntax-only` on `SweetDisplay.cpp` OK.
+Branch `cursor/dpu-smmu-flip-86b7`, PR https://github.com/devaxto/ios-davinci/pull/1
+against `gpu-bringup`. `gh workflow run` from this agent returned 403
+(integration token cannot dispatch). The workflow now also runs on
+pull requests into `gpu-bringup`, so that PR is the build. Phone boot
+still needs the kernel artifact and davinci in fastboot. Fallback image
+is still `shim-boot-0096-touch.img` (`sweetfb_flip=0`).
+
 ### >>> UPDATE 2026-11-09 ~22:40 - 0103 log read: the surface is a black frame, the panel ignores its markers <<<
 
 1. **`logs/boot-0103-feel.txt`** (4,198,400 B read, ring 4,194,304, total

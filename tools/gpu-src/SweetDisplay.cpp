@@ -49,10 +49,31 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
 #define SSPP_SRC_FORMAT     0x030u
 #define SSPP_SRC_UNPACK     0x034u
 #define SSPP_SRC_OP_MODE    0x038u
+#define SSPP_PIX_C0_LR      0x100u
+#define SSPP_PIX_C0_TB      0x104u
+#define SSPP_PIX_C0_REQ     0x108u
+#define SSPP_PIX_C3_LR      0x120u
+#define SSPP_PIX_C3_TB      0x124u
+#define SSPP_PIX_C3_REQ     0x128u
 #define SSPP_MULTIRECT_MODE 0x170u
 #define CTL_FLUSH           0x018u
 #define CTL_START           0x01Cu
 #define CTL_LAYER           0x000u
+/*
+ * sdm670-sde.dtsi (same SDE generation as SM7150): qseedv3 at +0xa00 from the
+ * VIG top, length 0xa0. QSEED3_OP_MODE is +0x04 inside that block; bit 0 is
+ * the scaler enable. DMA pipes have no scaler.
+ */
+#define SSPP_QSEED_OFF      0xa00u
+#define QSEED3_OP_MODE      0x004u
+#define QSEED3_SRC_SIZE     0x040u
+#define QSEED3_DST_SIZE     0x048u
+
+/* apps SMMU. MDSS stream is the sm7150.dtsi value: sid 0x800, mask 0x440. */
+#define SMMU_PA             0x15000000u
+#define SMMU_SIZE           0x00100000u
+#define MDSS_STREAM_ID      0x800u
+#define MDSS_STREAM_MASK    0x440u
 
 /*
  * The vendor packing is (h << 16) | w for sizes and (y << 16) | x for
@@ -136,6 +157,10 @@ struct sweet_dpu_state {
 	int         video_mode;     /* INTF/PP counters moved */
 	int         ready;
 	int         disabled;       /* a flip failed to latch, stay on CPU copy */
+	int         fetch_saved;    /* pix-ext + scaler captured before the first flip */
+	uint32_t    orig_pix[6];    /* C0 LR/TB/REQ, C3 LR/TB/REQ */
+	uint32_t    orig_qseed_op;
+	int         smmu_bypassed;  /* display context left with SCTLR.M clear */
 	const char *sspp_name;
 };
 
@@ -348,6 +373,247 @@ dpu_commit(void)
 	}
 }
 
+static int
+dpu_sspp_is_vig(void)
+{
+	return g_dpu.sspp_name != NULL && g_dpu.sspp_name[0] == 'v';
+}
+
+static void
+dpu_save_fetch(void)
+{
+	if (!g_dpu.ready || g_dpu.fetch_saved) {
+		return;
+	}
+	g_dpu.orig_pix[0] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_LR);
+	g_dpu.orig_pix[1] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_TB);
+	g_dpu.orig_pix[2] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_REQ);
+	g_dpu.orig_pix[3] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_LR);
+	g_dpu.orig_pix[4] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_TB);
+	g_dpu.orig_pix[5] = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_REQ);
+	if (dpu_sspp_is_vig()) {
+		g_dpu.orig_qseed_op = dpu_rd(g_dpu.mdss,
+		    g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_OP_MODE);
+	}
+	g_dpu.fetch_saved = 1;
+}
+
+/*
+ * A 1:1 window still fetches through whatever pixel-extension and QSEED state
+ * the bootloader left. 0103 painted markers into the surface and none of them
+ * reached the panel, so the fetch is rewritten for the window we program:
+ * no extension, REQ_PIXELS = height<<16 | width, scaler enable cleared.
+ */
+static void
+dpu_program_fetch(uint32_t width, uint32_t height)
+{
+	uint32_t req, op;
+
+	if (!g_dpu.ready || width == 0 || height == 0) {
+		return;
+	}
+	dpu_save_fetch();
+	req = ((height & 0xffffu) << 16) | (width & 0xffffu);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_LR, 0);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_TB, 0);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_REQ, req);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_LR, 0);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_TB, 0);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_REQ, req);
+	if (dpu_sspp_is_vig()) {
+		op = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_OP_MODE);
+		if (op & 1u) {
+			dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_OP_MODE,
+			    op & ~1u);
+		}
+	}
+}
+
+static void
+dpu_restore_fetch(void)
+{
+	if (!g_dpu.ready || !g_dpu.fetch_saved) {
+		return;
+	}
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_LR, g_dpu.orig_pix[0]);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_TB, g_dpu.orig_pix[1]);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_REQ, g_dpu.orig_pix[2]);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_LR, g_dpu.orig_pix[3]);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_TB, g_dpu.orig_pix[4]);
+	dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_REQ, g_dpu.orig_pix[5]);
+	if (dpu_sspp_is_vig()) {
+		dpu_wr(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_OP_MODE,
+		    g_dpu.orig_qseed_op);
+	}
+}
+
+static void
+dpu_log_fetch(const char *when)
+{
+	uint32_t qop = 0, qsrc = 0, qdst = 0;
+
+	if (!g_dpu.ready) {
+		return;
+	}
+	if (dpu_sspp_is_vig()) {
+		qop = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_OP_MODE);
+		qsrc = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_SRC_SIZE);
+		qdst = dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_QSEED_OFF + QSEED3_DST_SIZE);
+	}
+	IOLog("SWEET DPU: %s fetch pix c0 %08x/%08x req %08x c3 %08x/%08x req %08x "
+	    "qseed op %08x src %08x dst %08x\n",
+	    when,
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_LR),
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_TB),
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C0_REQ),
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_LR),
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_TB),
+	    dpu_rd(g_dpu.mdss, g_dpu.sspp_off + SSPP_PIX_C3_REQ),
+	    qop, qsrc, qdst);
+}
+
+/*
+ * The splash PA 0x9c000000 is what ABL wrote into SRC_ADDR, so that address
+ * is visible to the display stream. The flip pool lands near 0xb3xxxxxx. If
+ * the apps SMMU is translating stream 0x800 and only the splash was mapped,
+ * SRC_ADDR reads back the new PA while the panel scans whatever the fault
+ * path returns. Qualcomm firmware traps an S2CR BYPASS write and turns it
+ * into FAULT, so the bypass is SCTLR.M = 0 on the context bank, which is the
+ * same thing Linux does for an identity domain on these chips.
+ *
+ * sweetfb_smmu=0 leaves the SMMU alone and only logs it.
+ */
+static void
+dpu_smmu_prepare(void)
+{
+	int enable = 1;
+	vm_offset_t smmu;
+	uint32_t scr0, idr0, idr1, pgshift, numpage, numsmrg, numcb, sid;
+	uint32_t matches = 0;
+	int flipped = 1;
+
+	PE_parse_boot_argn("sweetfb_smmu", &enable, sizeof(enable));
+	PE_parse_boot_argn("sweetfb_flip", &flipped, sizeof(flipped));
+
+	smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
+	if (smmu == 0) {
+		IOLog("SWEET SMMU: map of 0x%08x failed\n", SMMU_PA);
+		return;
+	}
+	scr0 = dpu_rd(smmu, 0x000u);
+	idr0 = dpu_rd(smmu, 0x020u);
+	idr1 = dpu_rd(smmu, 0x024u);
+	if (idr0 == 0 || idr0 == 0xffffffffu || idr1 == 0xffffffffu) {
+		IOLog("SWEET SMMU: idr0 0x%08x idr1 0x%08x, not touching it\n",
+		    idr0, idr1);
+		return;
+	}
+	pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
+	numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
+	numsmrg = idr0 & 0xffu;
+	numcb = idr1 & 0xffu;
+	IOLog("SWEET SMMU: scr0 0x%08x idr0 0x%08x idr1 0x%08x pageshift %u "
+	    "smrg %u cb %u clientpd %u sms %u exids %u\n",
+	    scr0, idr0, idr1, pgshift, numsmrg, numcb,
+	    scr0 & 1u, (idr0 >> 27) & 1u, (idr0 >> 8) & 1u);
+	if (scr0 & 1u) {
+		IOLog("SWEET SMMU: CLIENTPD, display stream already bypasses\n");
+		return;
+	}
+	if (((idr0 >> 27) & 1u) == 0) {
+		IOLog("SWEET SMMU: no stream matching, cannot find sid 0x%x\n",
+		    MDSS_STREAM_ID);
+		return;
+	}
+	if (numsmrg > 128u) {
+		numsmrg = 128u;
+	}
+
+	for (uint32_t i = 0; i < numsmrg; i++) {
+		uint32_t smr = dpu_rd(smmu, 0x800u + 4u * i);
+		uint32_t s2cr, id, mask, type, cbndx, sctlr, fsr;
+		uint32_t ttbr_lo, ttbr_hi, cb_byte;
+		vm_offset_t cb;
+
+		if ((smr & (1u << 31)) == 0) {
+			continue;
+		}
+		id = smr & 0xffffu;
+		mask = (smr >> 16) & 0xffffu;
+		/*
+		 * A stream matches when the unmasked bits agree. Also accept the
+		 * raw DT sid, and the sid with the DT mask bits set, so a firmware
+		 * SMR programmed either way is still found.
+		 */
+		sid = MDSS_STREAM_ID;
+		if ((((id ^ sid) & ~mask) & 0xffffu) != 0 &&
+		    ((((id ^ (sid | MDSS_STREAM_MASK)) & ~mask) & 0xffffu) != 0) &&
+		    id != sid) {
+			continue;
+		}
+		s2cr = dpu_rd(smmu, 0xc00u + 4u * i);
+		type = (s2cr >> 16) & 3u;
+		cbndx = s2cr & 0xffu;
+		matches++;
+		IOLog("SWEET SMMU: smr%u id 0x%x mask 0x%x s2cr 0x%08x type %u cb %u\n",
+		    i, id, mask, s2cr, type, cbndx);
+		if (type == 1u) {
+			IOLog("SWEET SMMU: stream already bypasses translation\n");
+			continue;
+		}
+		if (type != 0u || cbndx >= numcb) {
+			IOLog("SWEET SMMU: stream is not a usable translation context\n");
+			continue;
+		}
+		cb_byte = (numpage + cbndx) << pgshift;
+		if (cb_byte + 0x70u > SMMU_SIZE) {
+			IOLog("SWEET SMMU: cb %u at +0x%x is outside the 1 MiB map\n",
+			    cbndx, cb_byte);
+			continue;
+		}
+		cb = smmu + cb_byte;
+		sctlr = dpu_rd(cb, 0x00u);
+		ttbr_lo = dpu_rd(cb, 0x20u);
+		ttbr_hi = dpu_rd(cb, 0x24u);
+		fsr = dpu_rd(cb, 0x58u);
+		IOLog("SWEET SMMU: cb%u sctlr 0x%08x M=%u ttbr0 0x%08x%08x "
+		    "tcr 0x%08x fsr 0x%08x far 0x%08x\n",
+		    cbndx, sctlr, sctlr & 1u, ttbr_hi, ttbr_lo,
+		    dpu_rd(cb, 0x30u), fsr, dpu_rd(cb, 0x60u));
+		if ((sctlr & 1u) == 0) {
+			IOLog("SWEET SMMU: translation already off, SRC_ADDR is physical\n");
+			continue;
+		}
+		if (enable <= 0 || flipped <= 0) {
+			IOLog("SWEET SMMU: translation on, leaving it "
+			    "(sweetfb_smmu=%d sweetfb_flip=%d)\n", enable, flipped);
+			continue;
+		}
+		dpu_wr(cb, 0x00u, sctlr & ~1u);
+		/* Drop stale translations so the next fetch uses the physical address. */
+		dpu_wr(smmu, 0x068u, 0);	/* TLBIALLNSNH */
+		dpu_wr(smmu, 0x070u, 0);	/* TLBGSYNC */
+		for (uint32_t spin = 0; spin < 1000u; spin++) {
+			if ((dpu_rd(smmu, 0x074u) & 1u) == 0) {
+				break;
+			}
+			IODelay(10);
+		}
+		sctlr = dpu_rd(cb, 0x00u);
+		IOLog("SWEET SMMU: cb%u sctlr now 0x%08x M=%u fsr 0x%08x\n",
+		    cbndx, sctlr, sctlr & 1u, dpu_rd(cb, 0x58u));
+		if ((sctlr & 1u) == 0) {
+			g_dpu.smmu_bypassed = 1;
+		} else {
+			IOLog("SWEET SMMU: SCTLR.M did not clear, flip may scan the wrong page\n");
+		}
+	}
+	if (matches == 0) {
+		IOLog("SWEET SMMU: no SMR matched mdss sid 0x%x mask 0x%x\n",
+		    MDSS_STREAM_ID, MDSS_STREAM_MASK);
+	}
+}
+
 void
 sweet_display_probe(uint64_t fb_phys, uint32_t fb_stride,
     uint32_t fb_width, uint32_t fb_height)
@@ -482,6 +748,12 @@ sweet_display_probe(uint64_t fb_phys, uint32_t fb_stride,
 	}
 
 	if (g_dpu.ready) {
+		uint32_t alt = dpu_rd(mdss, g_dpu.sspp_off + 0x1000u + SSPP_SRC0_ADDR);
+
+		dpu_save_fetch();
+		dpu_log_fetch("boot");
+		IOLog("SWEET DPU: src_addr at sspp+0x1000 is 0x%08x (sde-off alias)\n", alt);
+		dpu_smmu_prepare();
 		IOLog("SWEET DPU: flip ready on %s SRC_ADDR=+0x%x YSTRIDE=+0x%x "
 		    "SRC_SIZE=+0x%x OUT_SIZE=+0x%x CTL0x%x flush=0x%x %s%s%s "
 		    "sizes %s\n",
@@ -518,6 +790,7 @@ dpu_restore(void)
 	    (dpu_rd(g_dpu.mdss, g_dpu.src_stride_off) & 0xffff0000u) |
 	    (g_dpu.orig_stride & 0xffffu));
 	dpu_wr(g_dpu.mdss, g_dpu.src_addr_off, g_dpu.orig_pa);
+	dpu_restore_fetch();
 	dpu_commit();
 	g_dpu.cur_pa = g_dpu.orig_pa;
 	g_dpu.cur_stride = g_dpu.orig_stride;
@@ -617,6 +890,7 @@ sweet_display_flip(uint32_t phys, uint32_t stride, uint32_t x, uint32_t y,
 		}
 		g_dpu.cur_stride = stride;
 	}
+	dpu_program_fetch(width, height);
 	dpu_wr(g_dpu.mdss, g_dpu.src_addr_off, phys);
 	dpu_commit();
 
@@ -646,6 +920,7 @@ sweet_display_flip(uint32_t phys, uint32_t stride, uint32_t x, uint32_t y,
 		    wrote_size ? " (window programmed)" : "");
 		if (g_dpu.flips_logged == 1) {
 			dpu_dump_sspp();
+			dpu_log_fetch("after flip");
 		}
 	}
 	g_dpu.cur_pa = phys;
