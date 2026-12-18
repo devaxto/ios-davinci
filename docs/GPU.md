@@ -198,6 +198,35 @@ plane register reading back as written. Replaced by:
   bootloader left a scaler or pixel-extension state that a panel-sized source
   window does not reset.
 
+### 0105 — physical fetch of the flip buffer
+
+0103 already showed the failure mode the chart was meant to classify: the
+surface held a real frame, the plane registers read back, and the markers
+never appeared. Two pieces of state the flip did not touch can produce that,
+and 0105 programs both before the next phone boot:
+
+- **Apps SMMU, stream `0x800`.** `sm7150.dtsi` attaches MDSS to
+  `<&apps_smmu 0x800 0x440>`. ABL left `SRC_ADDR` holding the splash PA
+  `0x9c000000`, so that address is visible to the display stream. The flip
+  pool is allocated from ordinary contiguous RAM and landed near
+  `0xb3xxxxxx` on the 0101–0103 boots. If the context bank is translating
+  and only the splash was mapped, `SRC_ADDR` still reads back the new PA
+  and the panel scans the fault path. The probe logs `SWEET SMMU:` lines
+  (SCR0, the matching SMR/S2CR, the context-bank SCTLR/TTBR/FSR). When
+  `SCTLR.M` is set and `sweetfb_flip` is on, 0105 clears `M` and
+  invalidates the non-secure TLB. `S2CR` is not written: Qualcomm firmware
+  turns an `S2CR` bypass into a fault. `sweetfb_smmu=0` keeps the log and
+  skips the write.
+- **Pixel extension and QSEED3.** On this SDE generation the VIG scaler
+  sits at `+0xa00` (`qseedv3`, `QSEED3_OP_MODE` bit 0). A flip writes
+  `SW_PIX_EXT` with no extension and `REQ_PIXELS = height<<16 | width`,
+  and clears the scaler enable. `SWEET DPU: boot fetch` / `after flip fetch`
+  records both. The splash restore puts the bootloader values back.
+
+The probe also logs `SRC_ADDR` at `sspp+0x1000`, the alias you get if the
+DTB SSPP offsets are relative to `mdp + sde-off` rather than to the MDP
+window the earlier dumps used.
+
 ### After the flip: hardware layers
 
 The DPU scans several SSPPs into one mixer with per-stage blending. Once a

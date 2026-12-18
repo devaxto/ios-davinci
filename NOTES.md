@@ -2,6 +2,29 @@
 
 ## Agent handoff / active work (2026-11-08, latest)
 
+### >>> UPDATE 2026-12-18 - 0105: DPU flip fetch (SMMU + QSEED), not yet built on the phone <<<
+
+Last phone result is still 0103 (2026-11-09): the CA surface held a real
+black frame, flips latched, and none of the fetchtest markers reached the
+panel. 0104 (chart + SSPP dump, CI 42659894924) was built and **not**
+recorded as booted. This session has no phone attached.
+
+0105 (`xnu/patches/0105-davinci-dpu-smmu-fetch.patch`, source
+`tools/gpu-src/SweetDisplay.cpp`) treats that as a fetch that is not
+reading the buffer we programmed:
+
+- SM7150 MDSS is on apps SMMU stream `0x800` (mask `0x440`). The probe
+  logs the matching SMR/S2CR and context bank. If `SCTLR.M` is set and
+  `sweetfb_flip` is on (the default), it clears `M` and does
+  `TLBIALLNSNH`. `sweetfb_smmu=0` logs only. S2CR is left untouched.
+- A flip rewrites `SW_PIX_EXT` for a 1:1 window and clears QSEED3 enable
+  at VIG `+0xa00`. `SWEET DPU: boot fetch` / `after flip fetch` plus
+  `src_addr at sspp+0x1000` are the new log lines.
+
+Local: `tools/check-patches.py` OK, `tools/verify-patch-chain.py 0099..0105`
+chain OK. CI and the phone boot are the next steps. Fallback image is
+still `shim-boot-0096-touch.img` (`sweetfb_flip=0`).
+
 ### >>> UPDATE 2026-11-09 ~22:40 - 0103 log read: the surface is a black frame, the panel ignores its markers <<<
 
 1. **`logs/boot-0103-feel.txt`** (4,198,400 B read, ring 4,194,304, total
