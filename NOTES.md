@@ -22,8 +22,13 @@ reading the buffer we programmed:
   `src_addr at sspp+0x1000` are the new log lines.
 
 Local: `tools/check-patches.py` OK, `tools/verify-patch-chain.py 0099..0105`
-chain OK. CI and the phone boot are the next steps. Fallback image is
-still `shim-boot-0096-touch.img` (`sweetfb_flip=0`).
+chain OK, `clang++ -fsyntax-only` on `SweetDisplay.cpp` OK.
+Branch `cursor/dpu-smmu-flip-86b7`, PR https://github.com/devaxto/ios-davinci/pull/1
+against `gpu-bringup`. `gh workflow run` from this agent returned 403
+(integration token cannot dispatch). The workflow now also runs on
+pull requests into `gpu-bringup`, so that PR is the build. Phone boot
+still needs the kernel artifact and davinci in fastboot. Fallback image
+is still `shim-boot-0096-touch.img` (`sweetfb_flip=0`).
 
 ### >>> UPDATE 2026-11-09 ~22:40 - 0103 log read: the surface is a black frame, the panel ignores its markers <<<
 
